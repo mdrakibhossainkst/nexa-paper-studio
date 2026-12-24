@@ -38,12 +38,12 @@
 
 ## Download
 
-Downloads are published on the Nexa Paper Studio website, linked from
-[Nexa Software Hub](https://nexasoftwarehub.pages.dev/).
+**Version 1.0.0** — download from the
+[Nexa Paper Studio website](https://nexapaperstudio.pages.dev/), or directly:
 
-- Windows 10/11 (64-bit) — installer
-- Mac — Apple Silicon (ARM) and Intel builds, clearly labelled
-- Android — APK
+- [Windows 10/11 (64-bit) — installer](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.0/Nexa-Paper-Studio-1.0.0-windows-x64-setup.exe)
+- [Mac — Universal, one file for Intel and Apple Silicon](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.0/Nexa-Paper-Studio-1.0.0-Mac-Universal.dmg)
+- [Android — APK](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.0/Nexa-Paper-Studio-1.0.0-android.apk)
 
 On a Mac, the first launch may ask you to allow the app once in
 System Settings → Privacy &amp; Security → “Open Anyway”.
