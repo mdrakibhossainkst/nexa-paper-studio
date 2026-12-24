@@ -1,0 +1,504 @@
+# Nexa Paper Studio — release workflow (DRAFT ONLY)
+# Public wrapper like the other Nexa apps: source is pulled from the
+# private nexa-paper-studio-source repo with a read-only deploy key
+# (secret NEXAPAPERSTUDIO_SOURCE_KEY); the draft release is created here.
+#
+# Manual only: run it from Actions > Release > Run workflow and enter the
+# version (e.g. 1.0.0). There is deliberately NO tag/push trigger, and the
+# release it creates is always a DRAFT. Nothing is published by this
+# workflow; publishing happens later, by hand, on the owner's word only,
+# with these exact same files (never rebuild at publish time).
+#
+# Builds, all into one draft release tagged v<version>:
+#   Nexa-Paper-Studio-<version>-windows-x64-setup.exe   (NSIS)
+#   Nexa-Paper-Studio-<version>-Mac-Universal.dmg       (Mac Universal: Intel + Apple Silicon, one file)
+#   Nexa-Paper-Studio-<version>-android.apk             (signed, see below)
+#   Nexa-Paper-Studio-<version>-android-debug.apk       (only if unsigned)
+#
+# OCR data: ben + eng traineddata from tesseract-ocr/tessdata_fast
+# (Apache-2.0) is downloaded in CI and bundled as Tauri resources, landing
+# in a tessdata/ folder in the app resource directory. The OCR engine
+# itself ships inside the app UI (Tesseract.js WebAssembly, Apache-2.0),
+# so OCR works on Windows, Mac and Android without a native binary.
+#
+# Android signing secrets (Settings > Secrets and variables > Actions):
+#   ANDROID_KEYSTORE_BASE64    base64 of the release keystore (.keystore/.jks)
+#   ANDROID_KEYSTORE_PASSWORD  keystore password
+#   ANDROID_KEY_ALIAS          key alias
+#   ANDROID_KEY_PASSWORD       key password
+# If any of the four is missing, a debug APK is built instead, named
+# *-android-debug.apk, with a loud warning — it is for testing only and
+# must not be published as the release APK. When all four are set, the
+# release APK is signed after the build with apksigner (the generated
+# Android project has no signing config wired in). gen/android is
+# gitignored, so the Android project is generated fresh in CI.
+# The keystore and passwords must NEVER be committed to the repo.
+#
+# Windows/macOS installers are unsigned (no paid certificates): Windows
+# shows "Unknown publisher", macOS may need Open Anyway on first launch.
+
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build as a DRAFT, e.g. 1.0.0 (no leading v)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TRUNK_VERSION: "0.22.2"
+  NDK_VERSION: "27.2.12479018"
+
+jobs:
+  prepare:
+    name: Validate version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      tag: ${{ steps.v.outputs.tag }}
+    steps:
+      - name: Validate and normalise version input
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION#v}"
+          if ! printf '%s' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "::error::Version '$INPUT_VERSION' is not a valid version like 1.0.0"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "Building Nexa Paper Studio $version as a DRAFT release (v$version)."
+
+  desktop:
+    name: Desktop (${{ matrix.label }})
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rust-targets: x86_64-pc-windows-msvc
+            bundles: nsis
+            bundle-dir: nsis
+            suffix: windows-x64-setup
+            ext: exe
+          - label: Mac Universal
+            os: macos-latest
+            target: universal-apple-darwin
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: dmg
+            bundle-dir: dmg
+            suffix: Mac-Universal
+            ext: dmg
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v7
+        with:
+          repository: mdrakibhossainkst/nexa-paper-studio-source
+          ref: main
+          ssh-key: ${{ secrets.NEXAPAPERSTUDIO_SOURCE_KEY }}
+          path: src
+          fetch-depth: 1
+
+      - name: Move source into workspace root
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -a src/. ./
+          rm -rf src .git
+          ls -la
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,${{ matrix.rust-targets }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-${{ matrix.target }}
+
+      - name: Cache Trunk + Tauri CLI binaries
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/trunk*
+            ~/.cargo/bin/cargo-tauri*
+          key: tools-trunk-${{ env.TRUNK_VERSION }}-tauri2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Trunk + Tauri CLI
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install trunk --version "$TRUNK_VERSION" --locked
+          cargo install tauri-cli --version "^2" --locked
+
+      - name: Download OCR language data (tessdata_fast ben + eng, Apache-2.0)
+        run: |
+          set -euo pipefail
+          dest="apps/desktop/src-tauri/resources/tessdata"
+          mkdir -p "$dest"
+          base="https://github.com/tesseract-ocr/tessdata_fast/raw/main"
+          curl -fsSL "$base/ben.traineddata" -o "$dest/ben.traineddata"
+          curl -fsSL "$base/eng.traineddata" -o "$dest/eng.traineddata"
+          cat > "$dest/NOTICE-tessdata.txt" <<'EOF'
+          ben.traineddata and eng.traineddata come from the Tesseract OCR
+          tessdata_fast repository (https://github.com/tesseract-ocr/tessdata_fast),
+          licensed under the Apache License 2.0.
+          EOF
+          ls -lh "$dest"
+          test -s "$dest/ben.traineddata"
+          test -s "$dest/eng.traineddata"
+
+      - name: Write release config override (version + bundled tessdata)
+        # tauri.conf.json has no bundle.resources yet and is not edited by
+        # CI; this generated override is merged in with --config instead.
+        # "resources/" -> "" places resources/tessdata/* at
+        # <resource dir>/tessdata/*, where the OCR code looks for it.
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cat > apps/desktop/src-tauri/tauri.release.conf.json <<EOF
+          {
+            "version": "$VERSION",
+            "bundle": {
+              "resources": {
+                "resources/": ""
+              }
+            }
+          }
+          EOF
+          cat apps/desktop/src-tauri/tauri.release.conf.json
+
+      - name: Verify designed DMG background (Mac)
+        # Same designed DMG window as the other Nexa software: background
+        # image + window/icon layout live in tauri.conf.json bundle.macOS.dmg.
+        if: runner.os == 'macOS'
+        run: |
+          test -s apps/desktop/src-tauri/dmg-background.png
+          test -s apps/desktop/src-tauri/dmg-background@2x.png
+          grep -q '"dmg"' apps/desktop/src-tauri/tauri.conf.json
+          echo "Designed DMG background present"
+
+      - name: Build desktop installer
+        working-directory: apps/desktop/src-tauri
+        env:
+          RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/nexa-paper-studio"
+        run: >-
+          cargo tauri build
+          --target ${{ matrix.target }}
+          --bundles ${{ matrix.bundles }}
+          --config tauri.release.conf.json
+
+      - name: Collect and rename installer
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          src_dir="target/${{ matrix.target }}/release/bundle/${{ matrix.bundle-dir }}"
+          # Exactly one installer of the expected type must exist.
+          count="$(find "$src_dir" -maxdepth 1 -name '*.${{ matrix.ext }}' | wc -l | tr -d ' ')"
+          if [ "$count" != "1" ]; then
+            echo "::error::Expected exactly 1 .${{ matrix.ext }} in $src_dir, found $count"
+            find "$src_dir" -maxdepth 1 -type f || true
+            exit 1
+          fi
+          src="$(find "$src_dir" -maxdepth 1 -name '*.${{ matrix.ext }}')"
+          dest="assets/Nexa-Paper-Studio-${VERSION}-${{ matrix.suffix }}.${{ matrix.ext }}"
+          cp "$src" "$dest"
+          ls -lh assets
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Nexa-Paper-Studio-${{ needs.prepare.outputs.version }}-${{ matrix.suffix }}
+          path: assets/*
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    needs: prepare
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v7
+        with:
+          repository: mdrakibhossainkst/nexa-paper-studio-source
+          ref: main
+          ssh-key: ${{ secrets.NEXAPAPERSTUDIO_SOURCE_KEY }}
+          path: src
+          fetch-depth: 1
+
+      - name: Move source into workspace root
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp -a src/. ./
+          rm -rf src .git
+          ls -la
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK + NDK
+        # The ubuntu runner already ships cmdline-tools (sdkmanager on
+        # PATH, ANDROID_HOME set). Install only packages that exist;
+        # android-actions/setup-android fails on the removed legacy
+        # "tools" package.
+        run: |
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$PATH"
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;${NDK_VERSION}"
+
+      - name: Install Rust Android targets
+        run: |
+          rustup target add aarch64-linux-android armv7-linux-androideabi x86_64-linux-android i686-linux-android
+
+      - name: Cache Trunk + Tauri CLI binaries
+        id: tools-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/trunk*
+            ~/.cargo/bin/cargo-tauri*
+          key: tools-trunk-${{ env.TRUNK_VERSION }}-tauri2-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Trunk + Tauri CLI
+        if: steps.tools-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install trunk --version "$TRUNK_VERSION" --locked
+          cargo install tauri-cli --version "^2" --locked
+
+      - name: Download OCR language data (tessdata_fast ben + eng, Apache-2.0)
+        run: |
+          set -euo pipefail
+          dest="apps/desktop/src-tauri/resources/tessdata"
+          mkdir -p "$dest"
+          base="https://github.com/tesseract-ocr/tessdata_fast/raw/main"
+          curl -fsSL "$base/ben.traineddata" -o "$dest/ben.traineddata"
+          curl -fsSL "$base/eng.traineddata" -o "$dest/eng.traineddata"
+          cat > "$dest/NOTICE-tessdata.txt" <<'EOF'
+          ben.traineddata and eng.traineddata come from the Tesseract OCR
+          tessdata_fast repository (https://github.com/tesseract-ocr/tessdata_fast),
+          licensed under the Apache License 2.0.
+          EOF
+          ls -lh "$dest"
+          test -s "$dest/ben.traineddata"
+          test -s "$dest/eng.traineddata"
+
+      - name: Write release config override (version + bundled tessdata)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cat > apps/desktop/src-tauri/tauri.release.conf.json <<EOF
+          {
+            "version": "$VERSION",
+            "bundle": {
+              "resources": {
+                "resources/": ""
+              }
+            }
+          }
+          EOF
+          cat apps/desktop/src-tauri/tauri.release.conf.json
+
+      - name: Initialize Android project
+        # gen/android is committed (own icons); generate only if missing.
+        # NDK_HOME must be exported in the shell: the workflow
+        # `env` context does not contain the runner's ANDROID_HOME.
+        working-directory: apps/desktop/src-tauri
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          test -d "$NDK_HOME" || { echo "NDK not found at $NDK_HOME"; ls "$ANDROID_HOME/ndk" || true; exit 1; }
+          if [ ! -d gen/android ]; then
+            cargo tauri android init --ci --skip-targets-install
+          fi
+
+      - name: Check for Android signing secrets
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Android signing secrets are not all set; building an UNSIGNED debug APK (*-android-debug.apk) for testing only. Do not publish it as the release APK."
+          fi
+
+      - name: Decode Android keystore
+        if: steps.signing.outputs.signed == 'true'
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: base64 -d <<< "$ANDROID_KEYSTORE_BASE64" > "$RUNNER_TEMP/nexa-release.keystore"
+
+      - name: Build Android APK
+        working-directory: apps/desktop/src-tauri
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/${NDK_VERSION}"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            cargo tauri android build --apk --config tauri.release.conf.json
+          else
+            cargo tauri android build --apk --debug --config tauri.release.conf.json
+          fi
+
+      - name: Collect APK (signing the release APK with apksigner)
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          out_dir="apps/desktop/src-tauri/gen/android/app/build/outputs/apk/universal"
+          if [ "$SIGNED" = "true" ]; then
+            unsigned="$out_dir/release/app-universal-release-unsigned.apk"
+            if [ ! -f "$unsigned" ]; then
+              echo "::error::Unsigned release APK not found at $unsigned"
+              find apps/desktop/src-tauri/gen/android/app/build/outputs -name '*.apk' || true
+              exit 1
+            fi
+            dest="assets/Nexa-Paper-Studio-${VERSION}-android.apk"
+            bt="$ANDROID_HOME/build-tools/34.0.0"
+            "$bt/zipalign" -f -p 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+            "$bt/apksigner" sign --ks "$RUNNER_TEMP/nexa-release.keystore" \
+              --ks-pass "pass:$ANDROID_KEYSTORE_PASSWORD" \
+              --ks-key-alias "$ANDROID_KEY_ALIAS" \
+              --key-pass "pass:$ANDROID_KEY_PASSWORD" \
+              --out "$dest" "$RUNNER_TEMP/aligned.apk"
+            "$bt/apksigner" verify "$dest"
+          else
+            debug_apk="$out_dir/debug/app-universal-debug.apk"
+            if [ ! -f "$debug_apk" ]; then
+              echo "::error::Debug APK not found at $debug_apk"
+              find apps/desktop/src-tauri/gen/android/app/build/outputs -name '*.apk' || true
+              exit 1
+            fi
+            dest="assets/Nexa-Paper-Studio-${VERSION}-android-debug.apk"
+            cp "$debug_apk" "$dest"
+            echo "::warning::This APK is an unsigned debug build for testing only."
+          fi
+          ls -lh assets
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Nexa-Paper-Studio-${{ needs.prepare.outputs.version }}-android
+          path: assets/*
+          if-no-files-found: error
+
+  draft-release:
+    name: Create draft release
+    needs: [prepare, desktop, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify all four platform files are present
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+          for f in \
+            "Nexa-Paper-Studio-${VERSION}-windows-x64-setup.exe" \
+            "Nexa-Paper-Studio-${VERSION}-Mac-Universal.dmg"; do
+            test -s "release-assets/$f" || { echo "::error::Missing release-assets/$f"; exit 1; }
+          done
+          if [ "$ANDROID_SIGNED" = "true" ]; then
+            test -s "release-assets/Nexa-Paper-Studio-${VERSION}-android.apk"
+          else
+            test -s "release-assets/Nexa-Paper-Studio-${VERSION}-android-debug.apk"
+            echo "::warning::Android APK in this draft is an unsigned DEBUG build (signing secrets not set)."
+          fi
+
+      - name: Create or update the DRAFT release (never publishes)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          ANDROID_SIGNED: ${{ needs.android.outputs.signed }}
+        run: |
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          if [ "$ANDROID_SIGNED" = "true" ]; then
+            android_line="- Nexa-Paper-Studio-${VERSION}-android.apk (Android, signed)"
+          else
+            android_line="- Nexa-Paper-Studio-${VERSION}-android-debug.apk (Android DEBUG build, unsigned - testing only, do not publish)"
+          fi
+          cat > notes.md <<EOF
+          Nexa Paper Studio ${VERSION} by Nexa Software Hub.
+
+          Downloads:
+          - Nexa-Paper-Studio-${VERSION}-windows-x64-setup.exe (Windows 10/11 64-bit)
+          - Nexa-Paper-Studio-${VERSION}-Mac-Universal.dmg (Mac Universal — one file for Intel and Apple Silicon)
+          ${android_line}
+
+          Making everyday work easier.
+          EOF
+          if gh release view "$TAG" --repo "$repo" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$TAG" --repo "$repo" --json isDraft --jq .isDraft)"
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::Release $TAG already exists and is PUBLISHED. Refusing to touch it; use a new version."
+              exit 1
+            fi
+            echo "Draft release $TAG already exists; updating its files."
+            gh release edit "$TAG" --repo "$repo" \
+              --title "Nexa Paper Studio $TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" --repo "$repo" --draft \
+              --target "${{ github.sha }}" \
+              --title "Nexa Paper Studio $TAG" --notes-file notes.md
+          fi
+          gh release upload "$TAG" release-assets/* --repo "$repo" --clobber
+          # Final guard: prove it is still a draft before calling it done.
+          is_draft="$(gh release view "$TAG" --repo "$repo" --json isDraft --jq .isDraft)"
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::Release $TAG is not a draft. Something is wrong; check GitHub immediately."
+            exit 1
+          fi
+          echo "Draft release ready (not published):"
+          gh release view "$TAG" --repo "$repo" --json url,isDraft,assets \
+            --jq '"URL: \(.url)\nDraft: \(.isDraft)\nAssets:\n" + ([.assets[].name] | join("\n"))'
