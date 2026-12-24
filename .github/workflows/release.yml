@@ -254,6 +254,89 @@ jobs:
           python3 -m dmgbuild -s apps/desktop/tools/dmg_settings.py -D app="$APP" -D bg="$RUNNER_TEMP/dmg-background.tiff" "Nexa Paper Studio" "$B/dmg/Nexa Paper Studio.dmg"
           ls -la "$B/dmg"
 
+      # dmgbuild 1.6.7 stores the background as a FILE named
+      # ".background.tiff" in the volume root (not a ".background" folder),
+      # and on some runners the .DS_Store it writes does not survive into
+      # the final image (run 51615454435: .background.tiff + Applications +
+      # .app present, no .DS_Store). So: mount the DMG, and if .DS_Store
+      # is missing or lacks the layout records, write it ourselves into a
+      # writable copy (same bwsp/icvp/Iloc records dmgbuild writes, with a
+      # mac_alias to the background file) and convert back to UDZO. The
+      # designed window (background + icon positions) is then really in
+      # the shipped DMG, and the verify step below proves it.
+      - name: Ensure DMG layout (.DS_Store background + icon positions)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          DMG="target/${{ matrix.target }}/release/bundle/dmg/Nexa Paper Studio.dmg"
+          python3 -m pip install --break-system-packages --quiet ds_store mac_alias 2>/dev/null || python3 -m pip install --quiet ds_store mac_alias
+          MNT=$(hdiutil attach -nobrowse -readonly -noautoopen "$DMG" | grep -o '/Volumes/.*' | head -1)
+          echo "Mounted at: $MNT"
+          ls -la "$MNT"
+          if python3 - "$MNT/.DS_Store" <<'PY'
+          import os, sys
+          p = sys.argv[1]
+          ok = os.path.isfile(p)
+          if ok:
+              from ds_store import DSStore
+              with DSStore.open(p, "r") as d:
+                  recs = [(e.filename, e.code.decode() if isinstance(e.code, bytes) else e.code) for e in d]
+              codes = {c for _, c in recs}
+              names = {f for f, c in recs if c == "Iloc"}
+              ok = {"icvp", "Iloc"} <= codes and {"Nexa Paper Studio.app", "Applications"} <= names
+              print("Existing .DS_Store records:", recs)
+          print("DMG layout already present:", ok)
+          sys.exit(0 if ok else 1)
+          PY
+          then
+            hdiutil detach "$MNT"
+            echo "DMG layout OK, nothing to repair"
+          else
+            hdiutil detach "$MNT"
+            echo "Writing .DS_Store layout into the DMG"
+            RW="$RUNNER_TEMP/nexa-paper-studio-rw.dmg"
+            hdiutil convert "$DMG" -format UDRW -ov -o "$RW"
+            MNT=$(hdiutil attach -nobrowse -noautoopen -owners off "$RW" | grep -o '/Volumes/.*' | head -1)
+            echo "Writable mount at: $MNT"
+            ls -la "$MNT"
+            python3 - "$MNT" <<'PY'
+          import glob, os, sys
+          from ds_store import DSStore
+          from mac_alias import Alias
+          mnt = sys.argv[1]
+          bg = next((p for p in glob.glob(os.path.join(mnt, ".background*")) if os.path.isfile(p)), None)
+          assert bg, "no background picture file (.background*) in DMG"
+          print("Background file:", bg)
+          bwsp = {
+              "ShowStatusBar": False, "ShowTabView": False, "ShowToolbar": False,
+              "ShowPathbar": False, "ShowSidebar": False, "SidebarWidth": 0,
+              "WindowBounds": "{{200, 140}, {660, 420}}",
+          }
+          icvp = {
+              "viewOptionsVersion": 1, "backgroundType": 2,
+              "backgroundImageAlias": Alias.for_file(bg).to_bytes(),
+              "gridOffsetX": 0.0, "gridOffsetY": 0.0, "gridSpacing": 100.0,
+              "arrangeBy": "none", "showIconPreview": True, "showItemInfo": False,
+              "labelOnBottom": True, "textSize": 13.0, "iconSize": 128.0,
+              "scrollPositionX": 0.0, "scrollPositionY": 0.0,
+          }
+          with DSStore.open(os.path.join(mnt, ".DS_Store"), "w+") as d:
+              d["."]["vSrn"] = ("long", 1)
+              d["."]["bwsp"] = bwsp
+              d["."]["icvp"] = icvp
+              d["."]["icvl"] = (b"type", b"icnv")
+              d["Nexa Paper Studio.app"]["Iloc"] = (170, 200)
+              d["Applications"]["Iloc"] = (490, 200)
+          print("Wrote .DS_Store: bwsp + icvp (background) + Iloc positions")
+          PY
+            ls -la "$MNT"
+            sync
+            hdiutil detach "$MNT"
+            hdiutil convert "$RW" -format UDZO -ov -o "$DMG"
+            rm -f "$RW"
+            ls -la "$(dirname "$DMG")"
+          fi
+
       - name: Verify the DMG (mount it, check background + .DS_Store layout)
         if: runner.os == 'macOS'
         run: |
@@ -261,9 +344,11 @@ jobs:
           DMG="target/${{ matrix.target }}/release/bundle/dmg/Nexa Paper Studio.dmg"
           MNT=$(hdiutil attach -nobrowse -readonly -noautoopen "$DMG" | grep -o '/Volumes/.*' | head -1)
           echo "Mounted at: $MNT"
-          ls -la "$MNT" "$MNT/.background"
+          ls -la "$MNT"
           test -f "$MNT/.DS_Store" || { echo "::error::DMG has no .DS_Store (Finder layout missing)"; exit 1; }
-          ls "$MNT/.background" | grep -Eqi 'tif|png' || { echo "::error::DMG has no background picture"; exit 1; }
+          # Background is the ".background.tiff" file (dmgbuild 1.6.7) or a
+          # ".background" folder on older dmgbuild — accept either.
+          ls -la "$MNT"/.background* >/dev/null 2>&1 || { echo "::error::DMG has no background picture"; exit 1; }
           test -L "$MNT/Applications" || { echo "::error::DMG has no Applications link"; exit 1; }
           test -d "$MNT/Nexa Paper Studio.app" || { echo "::error::DMG has no Nexa Paper Studio.app"; exit 1; }
           python3 -m pip install --break-system-packages --quiet ds_store 2>/dev/null || python3 -m pip install --quiet ds_store
