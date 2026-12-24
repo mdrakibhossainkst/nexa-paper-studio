@@ -1,7 +1,8 @@
-# Nexa Paper Studio — release workflow (DRAFT ONLY)
 # Public wrapper like the other Nexa apps: source is pulled from the
 # private nexa-paper-studio-source repo with a read-only deploy key
 # (secret NEXAPAPERSTUDIO_SOURCE_KEY); the draft release is created here.
+# Keep this file in step with the private repo's release workflow.
+# Nexa Paper Studio — release workflow (DRAFT ONLY)
 #
 # Manual only: run it from Actions > Release > Run workflow and enter the
 # version (e.g. 1.0.0). There is deliberately NO tag/push trigger, and the
@@ -101,7 +102,10 @@ jobs:
             os: macos-latest
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: dmg
+            # Only the .app from Tauri: the DMG is made with dmgbuild below
+            # (Tauri/Finder DMG styling cannot run on the headless runner,
+            # so its DMG opens plain — NexaTube 1.0.5 fix, same here).
+            bundles: app
             bundle-dir: dmg
             suffix: Mac-Universal
             ext: dmg
@@ -188,17 +192,40 @@ jobs:
           EOF
           cat apps/desktop/src-tauri/tauri.release.conf.json
 
-      - name: Verify designed DMG background (Mac)
-        # Same designed DMG window as the other Nexa software: background
-        # image + window/icon layout live in tauri.conf.json bundle.macOS.dmg.
-        if: runner.os == 'macOS'
+      - name: Verify OCR engine is bundled (Windows + Mac)
+        # The app's OCR engine is Tesseract.js (WebAssembly) inside
+        # the frontend bundle, with ben+eng language data beside it;
+        # there is no native tesseract binary to ship. Fail the build
+        # if any piece is missing, so an installer can never go out
+        # with OCR silently broken. Trunk copies public/ocr into
+        # dist/ocr via the copy-dir link in index.html, and Tauri
+        # embeds dist as frontendDist.
         run: |
-          test -s apps/desktop/src-tauri/dmg-background.png
-          test -s apps/desktop/src-tauri/dmg-background@2x.png
-          grep -q '"dmg"' apps/desktop/src-tauri/tauri.conf.json
-          echo "Designed DMG background present"
+          set -euo pipefail
+          for f in \
+            apps/desktop/src-ui/public/ocr/tesseract.min.js \
+            apps/desktop/src-ui/public/ocr/worker.min.js \
+            apps/desktop/src-ui/public/ocr/tesseract-core-lstm.wasm.js \
+            apps/desktop/src-ui/public/ocr/tesseract-core-simd-lstm.wasm.js \
+            apps/desktop/src-ui/public/ocr/nexa-ocr.js \
+            apps/desktop/src-ui/public/ocr/tessdata/ben.traineddata \
+            apps/desktop/src-ui/public/ocr/tessdata/eng.traineddata \
+            apps/desktop/src-tauri/resources/tessdata/ben.traineddata \
+            apps/desktop/src-tauri/resources/tessdata/eng.traineddata; do
+            test -s "$f" || { echo "::error::Missing OCR file $f"; exit 1; }
+          done
+          grep -q 'copy-dir" href="public/ocr"' apps/desktop/src-ui/index.html
+          grep -rq 'ocr/tesseract.min.js' apps/desktop/src-ui/index.html apps/desktop/src-ui/src/tauri_api.rs
+          echo "OCR engine (Tesseract.js WASM) + ben/eng data present for bundling"
 
       - name: Build desktop installer
+        # Windows NSIS compression is bzip2 (tauri.conf.json
+        # bundle.windows.nsis.compression), not Tauri's default solid LZMA:
+        # the 1.0.0 LZMA-packed installer drew a lone Microsoft false
+        # positive on VirusTotal, so the packing itself is changed (plus
+        # branded installer art) and the result must be re-scanned clean
+        # before it is given out. Mac builds only the .app here; the DMG
+        # is made with dmgbuild in the next step.
         working-directory: apps/desktop/src-tauri
         env:
           RUSTFLAGS: "--remap-path-prefix=${{ github.workspace }}=/nexa-paper-studio"
@@ -207,6 +234,53 @@ jobs:
           --target ${{ matrix.target }}
           --bundles ${{ matrix.bundles }}
           --config tauri.release.conf.json
+
+      - name: Mac DMG with background + icon layout (dmgbuild writes .DS_Store directly)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          B="target/${{ matrix.target }}/release/bundle"
+          APP="$(ls -d "$B"/macos/*.app | head -1)"
+          echo "App: $APP"
+          test -s apps/desktop/src-tauri/dmg-background.png
+          test -s apps/desktop/src-tauri/dmg-background@2x.png
+          python3 -m pip install --break-system-packages --quiet "dmgbuild==1.6.7" || python3 -m pip install --quiet "dmgbuild==1.6.7"
+          # Retina-ready background: one TIFF with the 1x and 2x pictures
+          tiffutil -cathidpicheck apps/desktop/src-tauri/dmg-background.png apps/desktop/src-tauri/dmg-background@2x.png -out "$RUNNER_TEMP/dmg-background.tiff"
+          mkdir -p "$B/dmg"
+          # dmg_settings.py also gates the build on the ad-hoc signature
+          # sealing the bundle and on the app being truly Universal
+          # (x86_64 + arm64 in the one DMG).
+          python3 -m dmgbuild -s apps/desktop/tools/dmg_settings.py -D app="$APP" -D bg="$RUNNER_TEMP/dmg-background.tiff" "Nexa Paper Studio" "$B/dmg/Nexa Paper Studio.dmg"
+          ls -la "$B/dmg"
+
+      - name: Verify the DMG (mount it, check background + .DS_Store layout)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          DMG="target/${{ matrix.target }}/release/bundle/dmg/Nexa Paper Studio.dmg"
+          MNT=$(hdiutil attach -nobrowse -readonly -noautoopen "$DMG" | grep -o '/Volumes/.*' | head -1)
+          echo "Mounted at: $MNT"
+          ls -la "$MNT" "$MNT/.background"
+          test -f "$MNT/.DS_Store" || { echo "::error::DMG has no .DS_Store (Finder layout missing)"; exit 1; }
+          ls "$MNT/.background" | grep -Eqi 'tif|png' || { echo "::error::DMG has no background picture"; exit 1; }
+          test -L "$MNT/Applications" || { echo "::error::DMG has no Applications link"; exit 1; }
+          test -d "$MNT/Nexa Paper Studio.app" || { echo "::error::DMG has no Nexa Paper Studio.app"; exit 1; }
+          python3 -m pip install --break-system-packages --quiet ds_store 2>/dev/null || python3 -m pip install --quiet ds_store
+          python3 - "$MNT/.DS_Store" <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
+          from ds_store import DSStore
+          with DSStore.open(sys.argv[1], "r") as d:
+              recs = [(e.filename, e.code.decode() if isinstance(e.code, bytes) else e.code) for e in d]
+          print("DMG .DS_Store records:", recs)
+          codes = {c for _, c in recs}
+          for need in ("icvp", "Iloc"):
+              assert need in codes, f"missing {need}"
+          names = {f for f, c in recs if c == "Iloc"}
+          assert "Nexa Paper Studio.app" in names and "Applications" in names, f"icon positions missing: {names}"
+          print("DMG layout OK: background view (icvp) + icon positions (Iloc) for Nexa Paper Studio.app and Applications")
+          PY
+          hdiutil detach "$MNT"
 
       - name: Collect and rename installer
         env:
