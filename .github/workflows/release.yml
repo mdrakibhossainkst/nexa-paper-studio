@@ -99,7 +99,7 @@ jobs:
             suffix: windows-x64-setup
             ext: exe
           - label: Mac Universal
-            os: macos-latest
+            os: macos-15-intel  # arm64 runner queue failed twice (run 51624670314: job not acquired); Intel pool builds the same Universal DMG
             target: universal-apple-darwin
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
             # Only the .app from Tauri: the DMG is made with dmgbuild below
