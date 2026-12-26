@@ -38,12 +38,12 @@
 
 ## Download
 
-**Version 1.0.3** — download from the
+**Version 1.0.4** — download from the
 [Nexa Paper Studio website](https://nexapaperstudio.pages.dev/), or directly:
 
-- [Windows 10/11 (64-bit) — installer](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.3/Nexa-Paper-Studio-1.0.3-windows-x64-setup.exe)
-- [Mac — Universal, one file for Intel and Apple Silicon](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.3/Nexa-Paper-Studio-1.0.3-Mac-Universal.dmg)
-- [Android — APK](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.3/Nexa-Paper-Studio-1.0.3-android.apk)
+- [Windows 10/11 (64-bit) — installer](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.4/Nexa-Paper-Studio-1.0.4-windows-x64-setup.exe)
+- [Mac — Universal, one file for Intel and Apple Silicon](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.4/Nexa-Paper-Studio-1.0.4-Mac-Universal.dmg)
+- [Android — APK](https://github.com/mdrakibhossainkst/nexa-paper-studio/releases/download/v1.0.4/Nexa-Paper-Studio-1.0.4-android.apk)
 
 On a Mac, the first launch may ask you to allow the app once in
 System Settings → Privacy &amp; Security → “Open Anyway”.
